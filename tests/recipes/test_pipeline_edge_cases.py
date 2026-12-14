@@ -4,6 +4,7 @@ os.environ["JAX_PLATFORMS"] = "cpu"
 
 import jax
 import jax.numpy as jnp
+import optax
 from flax import nnx
 
 import pytest
@@ -277,6 +278,98 @@ def test_multistep_optimizer():
         )
 
         pipeline.train(nnx.Rngs(0), nsteps=4, save_model=False)
+
+
+def _reference_lr_schedule(nsteps, warmup_steps, decay_transition, max_lr, min_lr):
+    """Schedule the optimizer should use, in real updates."""
+    warmup = optax.linear_schedule(1e-7, max_lr, warmup_steps)
+    constant = optax.constant_schedule(max_lr)
+    decay = optax.cosine_decay_schedule(
+        init_value=max_lr,
+        decay_steps=int((1 - decay_transition) * nsteps),
+        alpha=min_lr / max_lr,
+    )
+    return optax.join_schedules(
+        [warmup, constant, decay],
+        [warmup_steps, int(decay_transition * nsteps)],
+    )
+
+
+def _opt_counts(opt_state):
+    """Every ``count`` leaf in an optimizer state (Adam and the schedule)."""
+    counts = []
+    for path, leaf in jax.tree_util.tree_leaves_with_path(opt_state):
+        if any(getattr(key, "name", None) == "count" for key in path):
+            counts.append(int(np.asarray(leaf)))
+    return counts
+
+
+def test_lr_schedule_is_not_stretched_by_multistep():
+    """Warmup and cosine decay follow real updates when ``multistep > 1``.
+
+    Config ``nsteps`` is the mini-step loop length. With ``multistep=2``,
+    ``warmup_steps=2`` and ``decay_transition=0.5``, scaling the schedule by
+    ``multistep`` keeps the learning rate at ``max_lr`` through the last
+    real update. Both pipeline optimizers must decay before that update, and
+    the inner step count must advance once per accumulated update.
+    """
+    from unittest.mock import patch
+
+    from gensbi.experimental.recipes.vae_pipeline import AbstractVAEPipeline
+    from gensbi.recipes.pipeline import AbstractPipeline
+
+    real_updates = 20
+    warmup_steps = 2
+    decay_transition = 0.5
+    max_lr = 1e-3
+    min_lr = 1e-5
+    reference = _reference_lr_schedule(
+        real_updates, warmup_steps, decay_transition, max_lr, min_lr
+    )
+    builders = (
+        AbstractPipeline._get_optimizer,
+        AbstractVAEPipeline._get_optimizer,
+    )
+
+    for get_optimizer in builders:
+        for multistep in (1, 2):
+            model = MockConditionalModel()
+            holder = type("Holder", (), {})()
+            holder.model = model
+            holder.training_config = {
+                "nsteps": real_updates * multistep,
+                "multistep": multistep,
+                "warmup_steps": warmup_steps,
+                "decay_transition": decay_transition,
+                "max_lr": max_lr,
+                "min_lr": min_lr,
+            }
+            captured = {}
+            real_adamw = optax.adamw
+
+            def spy(learning_rate, *args, **kwargs):
+                captured["schedule"] = learning_rate
+                return real_adamw(learning_rate, *args, **kwargs)
+
+            with patch.object(optax, "adamw", spy):
+                optimizer = get_optimizer(holder)
+
+            schedule = captured["schedule"]
+            for step in range(real_updates):
+                np.testing.assert_allclose(schedule(step), reference(step), rtol=0, atol=0)
+            # Last applied rate is schedule(real_updates - 1); decay has started.
+            assert float(schedule(real_updates - 1)) < max_lr
+
+            _, grads = nnx.value_and_grad(lambda m: jnp.sum(m.dummy[...]))(model)
+            seen = 0
+            for i in range(real_updates * multistep):
+                optimizer.update(model, grads)
+                if (i + 1) % multistep == 0:
+                    seen += 1
+                counts = _opt_counts(optimizer.opt_state)
+                assert counts, "optimizer state has no step count"
+                assert all(c == seen for c in counts)
+            assert seen == real_updates
 
 
 # --- Tests for ConditionalPipeline edge cases ---

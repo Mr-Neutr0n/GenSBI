@@ -325,15 +325,22 @@ class AbstractVAEPipeline:
         """
         Construct the optimizer for training, including learning rate scheduling and gradient clipping.
 
+        The schedule is in real optimizer updates. ``optax.MultiSteps`` keeps
+        the inner optimizer state, which holds the schedule step, only when a
+        group of ``multistep`` mini-steps is emitted. ``training_config["nsteps"]``
+        is the mini-step loop length (YAML ``nsteps`` is already multiplied by
+        ``multistep``), so warmup and the decay boundary are not scaled again.
+
         Returns
         -------
         optimizer : nnx.Optimizer
             The optimizer instance for the model.
         """
-        warmup_steps = (
-            self.training_config["warmup_steps"] * self.training_config["multistep"]
-        )
-        nsteps = self.training_config["nsteps"]
+        # See the docstring: scaling these by ``multistep`` stretches warmup
+        # and can place cosine decay after the last real update.
+        multistep = self.training_config["multistep"]
+        warmup_steps = self.training_config["warmup_steps"]
+        nsteps = self.training_config["nsteps"] // multistep
         max_lr = self.training_config["max_lr"]
         min_lr = self.training_config["min_lr"]
 

@@ -10,6 +10,17 @@ The changelog starts at 0.5.0. Breaking changes from earlier releases that
 still bite code written against the first tutorials are collected in
 [Migration notes](#migration-notes).
 
+## [Unreleased]
+
+### Fixed
+
+- Learning-rate warmup and cosine decay are no longer stretched when
+  `multistep > 1`. The schedule was built in mini-steps, but
+  `optax.MultiSteps` advances it once per accumulated update, so warmup
+  ran long and decay could start after the last update. The schedule is
+  now defined in real optimizer updates, in `AbstractPipeline` and the
+  experimental VAE pipeline.
+
 ## [0.5.4] - 2026-11-24
 
 ### Added
